@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skillci"
+version = "0.1.0"
+description = "Deterministic offline linter and CI gate for agent SKILL.md files"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Bibek Lamichhane" }]
+keywords = ["ai-agents", "skills", "linter", "ci", "sarif"]
+
+[project.scripts]
+skillci = "skillci.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
