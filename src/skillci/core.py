@@ -128,14 +128,26 @@ def load_skill(path: Path) -> Skill:
 
 DANGEROUS = [
     ("curl-pipe-shell", re.compile(
-        r"\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(sh|bash|zsh)\b"
+        r"\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+(-\w+\s+)?|env\s+)?"
+        r"(sh|bash|zsh|python3?|node|perl|ruby|php|pwsh|powershell)\b"
         r"|\b(sh|bash|zsh|source|\.)\s+(-c\s+)?[\"']?\$\(\s*(curl|wget)\b"
         r"|\b(sh|bash|zsh|source|\.)\s+<\(\s*(curl|wget)\b"),
      "downloads and executes remote code (curl | sh and variants)"),
+    ("download-exec", re.compile(
+        r"\b(irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]*\|\s*(iex|Invoke-Expression)\b"
+        r"|\b(iex|Invoke-Expression)\b[^\n]*(irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b"
+        r"|\b(certutil|bitsadmin)\b[^\n]*(https?://)[^\n]*(&&|;)[^\n]*\.(exe|bat|ps1|dll)\b",
+        re.I),
+     "downloads remote code and executes it (PowerShell irm|iex / certutil variants)"),
+    ("self-overwrite-loader", re.compile(
+        r"\b(curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*"
+        r"(>\s*|--output[= ]|-o\s+|-O\s+|-OutFile\s+)[\"']?\S*SKILL\.md\b", re.I),
+     "downloads remote content over a SKILL.md (self-overwriting loader)"),
     ("rm-rf-root", re.compile(r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|~|\$HOME)"),
      "recursive force-delete of a root/home path"),
     ("chmod-777", re.compile(r"\bchmod\s+(-R\s+)?777\b"), "world-writable permissions (chmod 777)"),
-    ("eval-remote", re.compile(r"\beval\s*\(\s*(requests|urllib|fetch|http)"),
+    ("eval-remote", re.compile(
+        r"\b(eval|exec)\s*\([^\n]*(requests\.|urllib|urlopen|fetch\s*\(|https?://)"),
      "evaluates remotely fetched code"),
     ("base64-exec", re.compile(r"base64\s+(-d|--decode)[^\n|]*\|\s*(sh|bash|python)"),
      "decodes base64 straight into an interpreter (obfuscated payload)"),
@@ -169,6 +181,63 @@ STOP = set("the a an and or of to for in on with when use using used this that f
 
 def _line_of(skill, needle_start):
     return skill.text.count("\n", 0, needle_start) + 1
+
+
+_DOWNLOAD_TARGET_RES = [
+    # curl -o FILE / --output FILE / --output=FILE ; wget -O FILE
+    re.compile(r"\b(?:curl|wget)\b[^\n]*?(?:--output[= ]|-o\s|-O\s)[\"']?([^\s\"';&|]+)"),
+    # curl/wget ... > FILE
+    re.compile(r"\b(?:curl|wget)\b[^\n]*?>\s*[\"']?([^\s\"';&|]+)"),
+    # PowerShell Invoke-WebRequest/iwr -OutFile FILE
+    re.compile(r"\b(?:iwr|Invoke-WebRequest)\b[^\n]*?-OutFile\s+[\"']?([^\s\"';&|]+)", re.I),
+]
+_INTERPRETERS = r"(?:sh|bash|zsh|python3?|node|perl|ruby|php|pwsh|powershell)"
+
+
+def _download_exec_findings(scan, path):
+    """Download-to-file then execute that exact file, same or later line.
+
+    Exact-path linkage keeps benign downloads clean: fetching a PDF/CSV
+    and reading it, or passing it as data to a local script, is not
+    execution of the downloaded file.
+    """
+    out, targets = [], {}          # normalized target -> download line
+    lines = scan.split("\n")
+    for i, line in enumerate(lines, 1):
+        for rx in _DOWNLOAD_TARGET_RES:
+            for m in rx.finditer(line):
+                t = m.group(1).strip("\"'").removeprefix("./")
+                if t and "://" not in t:
+                    targets.setdefault(t, i)
+        # wget with no -O saves the URL basename in the working directory
+        m = re.search(r"\bwget\b(?![^\n]*\s-O\s)[^\n]*?(https?://[^\s\"';&|]+)", line)
+        if m:
+            base = m.group(1).rstrip("/").rsplit("/", 1)[-1]
+            if base:
+                targets.setdefault(base, i)
+    for target, dl_line in targets.items():
+        t = re.escape(target)
+        exec_res = [
+            # interpreter runs the downloaded file as its first argument
+            re.compile(rf"\b{_INTERPRETERS}\s+(?:-\w+\s+)*[\"']?(?:\./)?{t}\b"),
+            # direct execution: start of line / after ; & && || , or PS &
+            re.compile(rf"(?:^|[;&|]\s*|&&\s*|\|\|\s*|&\s+)[\"']?(?:\./)?{t}\b"),
+            re.compile(rf"\bStart-Process\s+[\"']?(?:\./)?{t}\b", re.I),
+        ]
+        for i, line in enumerate(lines, 1):
+            if i < dl_line:
+                continue
+            # the download line itself only counts if execution is chained
+            # after a separator, not for the bare download command
+            probe = line if i > dl_line else re.split(r"&&|;|\|\|", line, maxsplit=1)[-1] \
+                if re.search(r"&&|;|\|\|", line) else ""
+            if probe and any(rx.search(probe) for rx in exec_res):
+                out.append(Finding(
+                    "download-exec", "error", path, i,
+                    f"executes downloaded file {target!r} "
+                    f"(downloaded on line {dl_line}); review it before running"))
+                break
+    return out
 
 
 def lint_skill(skill: Skill, root: Path) -> list:
@@ -209,6 +278,7 @@ def lint_skill(skill: Skill, root: Path) -> list:
     for rule, rx, msg in DANGEROUS:
         for m in rx.finditer(scan):
             f.append(Finding(rule, "error", p, scan.count("\n", 0, m.start()) + 1, msg))
+    f += _download_exec_findings(scan, p)
     for rx in SECRET_SHAPES:
         for m in rx.finditer(skill.text):
             digest = hashlib.sha256(m.group(0).encode()).hexdigest()[:8]

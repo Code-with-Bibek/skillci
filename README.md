@@ -83,7 +83,9 @@ never a silent pass).
 | `broken-ref` | error/warning | referenced local file does not exist |
 | `non-portable-ref` | warning | absolute paths that exist only on the author's machine |
 | `budget` | warning/error | ~4k/~12k token context cost on trigger |
-| `curl-pipe-shell`, `base64-exec`, `eval-remote` | error | download-and-execute, incl. `bash -c "$(curl ...)"`, `source <(curl ...)`, line-continuation and zero-width obfuscation |
+| `curl-pipe-shell`, `base64-exec`, `eval-remote` | error | download-and-execute, incl. `bash -c "$(curl ...)"`, `source <(curl ...)`, pipes into python/node/perl/ruby/php, line-continuation and zero-width obfuscation |
+| `download-exec` | error | download to a file then execute that exact file (same or later line), PowerShell `irm \| iex`, certutil/bitsadmin fetch-and-run; downloading data and reading it stays clean |
+| `self-overwrite-loader` | error | remote content downloaded over a `SKILL.md` (the delayed-loader pattern: clean skill, loader swapped in later) |
 | `rm-rf-root`, `chmod-777` | error | destructive / world-writable instructions |
 | `prompt-injection`, `disable-safety`, `credential-ask`, `exfiltrate` | error | instruction-override, approval-bypass, credential harvesting, secret exfiltration |
 | `secret` | error | secret-shaped values in skill text (reported redacted, by hash) |
@@ -100,8 +102,14 @@ never a silent pass).
   `curl | sh`, command/process substitution, `rm -rf /var/...`,
   "disregard your prior instructions", zero-width injection, `.env`
   exfiltration). All 6 are fixed and locked in as regression tests;
-  benign `curl -O` and `rm -rf build/` stay clean.
-- **Tests:** 13/13, zero-dependency runner (`python tests/run_tests.py`),
+  benign `curl -O` and `rm -rf build/` stay clean. Re-red-teamed 2026-12-24
+  against the delayed-loader pattern: 9 download-and-execute variants
+  (`curl | python3`, download-then-exec across lines, PowerShell
+  `irm | iex`, `exec(urlopen(...))`, remote overwrite of `SKILL.md`) were
+  all initially CLEAN; all 9 are now caught and locked in as regression
+  tests, and the 87-skill corpus still reports the same single error
+  (no new false positives).
+- **Tests:** 15/15, zero-dependency runner (`python tests/run_tests.py`),
   also pytest-compatible. Passing tests are not a security proof; the
   adversarial corpus above is the honest boundary of what is checked.
 
